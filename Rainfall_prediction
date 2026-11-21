@@ -1,0 +1,509 @@
+import os
+import warnings
+import joblib
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+from sklearn.model_selection import train_test_split, GridSearchCV
+from sklearn.compose import ColumnTransformer
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
+from sklearn.impute import SimpleImputer
+from sklearn.linear_model import LogisticRegression
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.metrics import (
+    accuracy_score,
+    precision_score,
+    recall_score,
+    f1_score,
+    classification_report,
+    confusion_matrix,
+    make_scorer
+)
+
+warnings.filterwarnings("ignore")
+
+os.makedirs("outputs", exist_ok=True)
+os.makedirs("models", exist_ok=True)
+
+sns.set_theme(style="whitegrid")
+
+plt.rcParams.update({
+    "figure.facecolor": "#FFFDF5",
+    "axes.facecolor": "#FFFFFF",
+    "axes.edgecolor": "#E0D8C8",
+    "axes.labelcolor": "#333333",
+    "text.color": "#333333",
+    "xtick.color": "#333333",
+    "ytick.color": "#333333",
+    "grid.color": "#EAEAEA",
+    "axes.titleweight": "bold",
+    "font.family": "sans-serif"
+})
+
+RED = "#D9534F"
+YELLOW = "#F4C542"
+GREEN = "#3A9D5D"
+DARK_GREEN = "#247A46"
+
+print("\nINDIAN RAINFALL PREDICTION PROJECT")
+
+df = pd.read_csv("indian_weather_rainfall_synthetic.csv")
+
+print("\nDataset Preview:")
+print(df.head())
+
+print("\nDataset Shape:")
+print(df.shape)
+
+print("\nDataset Information:")
+print(df.info())
+
+print("\nMissing Values:")
+print(df.isnull().sum())
+
+df = df.dropna(subset=["RainTomorrow"]).copy()
+
+df["RainTomorrow"] = df["RainTomorrow"].astype(str).str.strip()
+df = df[df["RainTomorrow"].isin(["Yes", "No"])].copy()
+
+df["Date"] = pd.to_datetime(df["Date"], errors="coerce")
+
+def date_to_season(date):
+    if pd.isna(date):
+        return np.nan
+
+    month = date.month
+
+    if month in [3, 4, 5]:
+        return "Summer"
+    elif month in [6, 7, 8, 9]:
+        return "Monsoon"
+    elif month in [10, 11]:
+        return "Post-Monsoon"
+    else:
+        return "Winter"
+
+df["Season"] = df["Date"].apply(date_to_season)
+
+df = df.drop(columns=["Date", "RISK_MM"], errors="ignore")
+df = df.drop_duplicates()
+
+X = df.drop(columns=["RainTomorrow"])
+y = df["RainTomorrow"]
+
+X = X.replace([np.inf, -np.inf], np.nan)
+
+X_train, X_test, y_train, y_test = train_test_split(
+    X,
+    y,
+    test_size=0.20,
+    random_state=42,
+    stratify=y
+)
+
+numeric_features = X_train.select_dtypes(
+    include=["int64", "float64"]
+).columns.tolist()
+
+categorical_features = X_train.select_dtypes(
+    include=["object", "category", "bool"]
+).columns.tolist()
+
+numeric_transformer = Pipeline(steps=[
+    ("imputer", SimpleImputer(strategy="median")),
+    ("scaler", StandardScaler())
+])
+
+try:
+    encoder = OneHotEncoder(
+        handle_unknown="ignore",
+        sparse_output=False
+    )
+except TypeError:
+    encoder = OneHotEncoder(
+        handle_unknown="ignore",
+        sparse=False
+    )
+
+categorical_transformer = Pipeline(steps=[
+    ("imputer", SimpleImputer(strategy="most_frequent")),
+    ("encoder", encoder)
+])
+
+preprocessor = ColumnTransformer(transformers=[
+    ("numeric", numeric_transformer, numeric_features),
+    ("categorical", categorical_transformer, categorical_features)
+])
+
+logistic_model = Pipeline(steps=[
+    ("preprocessor", preprocessor),
+    ("classifier", LogisticRegression(
+        class_weight="balanced",
+        max_iter=1000,
+        random_state=42
+    ))
+])
+
+random_forest_model = Pipeline(steps=[
+    ("preprocessor", preprocessor),
+    ("classifier", RandomForestClassifier(
+        class_weight="balanced",
+        random_state=42,
+        n_jobs=-1
+    ))
+])
+
+print("\nTraining Logistic Regression...")
+
+logistic_model.fit(X_train, y_train)
+
+print("\nTraining Random Forest with Hyperparameter Tuning...")
+
+recall_scorer = make_scorer(
+    recall_score,
+    pos_label="Yes",
+    zero_division=0
+)
+
+param_grid = {
+    "classifier__n_estimators": [100, 200],
+    "classifier__max_depth": [None, 15],
+    "classifier__min_samples_split": [2, 5],
+    "classifier__min_samples_leaf": [1, 2]
+}
+
+grid_search = GridSearchCV(
+    estimator=random_forest_model,
+    param_grid=param_grid,
+    cv=3,
+    scoring=recall_scorer,
+    n_jobs=-1,
+    verbose=1
+)
+
+grid_search.fit(X_train, y_train)
+
+best_rf_model = grid_search.best_estimator_
+
+print("\nBest Random Forest Parameters:")
+print(grid_search.best_params_)
+
+def evaluate_model(model, model_name):
+    predictions = model.predict(X_test)
+
+    accuracy = accuracy_score(y_test, predictions)
+    precision = precision_score(
+        y_test,
+        predictions,
+        pos_label="Yes",
+        zero_division=0
+    )
+    recall = recall_score(
+        y_test,
+        predictions,
+        pos_label="Yes",
+        zero_division=0
+    )
+    f1 = f1_score(
+        y_test,
+        predictions,
+        pos_label="Yes",
+        zero_division=0
+    )
+
+    cm = confusion_matrix(
+        y_test,
+        predictions,
+        labels=["No", "Yes"]
+    )
+
+    print(f"\n{model_name} Classification Report")
+    print(classification_report(
+        y_test,
+        predictions,
+        labels=["No", "Yes"],
+        zero_division=0
+    ))
+
+    print(f"{model_name} Accuracy: {accuracy:.4f}")
+    print(f"{model_name} Precision: {precision:.4f}")
+    print(f"{model_name} Recall: {recall:.4f}")
+    print(f"{model_name} F1 Score: {f1:.4f}")
+
+    print("\nConfusion Matrix:")
+    print(cm)
+
+    return {
+        "Model": model_name,
+        "Accuracy": accuracy,
+        "Precision": precision,
+        "Recall": recall,
+        "F1 Score": f1,
+        "Confusion Matrix": cm
+    }
+
+lr_results = evaluate_model(
+    logistic_model,
+    "Logistic Regression"
+)
+
+rf_results = evaluate_model(
+    best_rf_model,
+    "Random Forest"
+)
+
+cm_lr = lr_results["Confusion Matrix"]
+cm_rf = rf_results["Confusion Matrix"]
+
+comparison = pd.DataFrame([
+    {
+        "Model": lr_results["Model"],
+        "Accuracy": lr_results["Accuracy"],
+        "Precision": lr_results["Precision"],
+        "Recall": lr_results["Recall"],
+        "F1 Score": lr_results["F1 Score"]
+    },
+    {
+        "Model": rf_results["Model"],
+        "Accuracy": rf_results["Accuracy"],
+        "Precision": rf_results["Precision"],
+        "Recall": rf_results["Recall"],
+        "F1 Score": rf_results["F1 Score"]
+    }
+])
+
+print("\nModel Comparison:")
+print(comparison)
+
+comparison.to_csv(
+    "outputs/model_comparison.csv",
+    index=False
+)
+
+transformed_features = best_rf_model.named_steps[
+    "preprocessor"
+].get_feature_names_out()
+
+transformed_features = [
+    feature.replace("numeric__", "").replace("categorical__", "")
+    for feature in transformed_features
+]
+
+feature_importances = best_rf_model.named_steps[
+    "classifier"
+].feature_importances_
+
+feature_importance = pd.DataFrame({
+    "Feature": transformed_features,
+    "Importance": feature_importances
+})
+
+top_features = feature_importance.nlargest(
+    20,
+    "Importance"
+).sort_values("Importance")
+
+feature_importance.to_csv(
+    "outputs/feature_importance.csv",
+    index=False
+)
+
+fig, axes = plt.subplots(
+    2,
+    2,
+    figsize=(17, 12)
+)
+
+fig.suptitle(
+    "Indian Rainfall Prediction Dashboard",
+    fontsize=22,
+    fontweight="bold",
+    color="#247A46",
+    y=0.98
+)
+
+rain_counts = df["RainTomorrow"].value_counts().reindex(
+    ["No", "Yes"],
+    fill_value=0
+)
+
+bars = axes[0, 0].bar(
+    rain_counts.index,
+    rain_counts.values,
+    color=[RED, GREEN],
+    width=0.55,
+    edgecolor="white",
+    linewidth=2
+)
+
+axes[0, 0].set_title(
+    "Rainfall Distribution",
+    fontsize=14,
+    pad=15
+)
+
+axes[0, 0].set_xlabel("Rain Tomorrow")
+axes[0, 0].set_ylabel("Number of Records")
+
+axes[0, 0].bar_label(
+    bars,
+    fmt="%.0f",
+    padding=5,
+    fontweight="bold"
+)
+
+axes[0, 0].grid(axis="y")
+axes[0, 0].grid(axis="x", visible=False)
+
+sns.heatmap(
+    cm_lr,
+    annot=True,
+    fmt="d",
+    cmap="RdYlGn",
+    linewidths=2,
+    linecolor="white",
+    cbar=False,
+    square=True,
+    annot_kws={"size": 13, "weight": "bold"},
+    xticklabels=["No", "Yes"],
+    yticklabels=["No", "Yes"],
+    ax=axes[0, 1]
+)
+
+axes[0, 1].set_title(
+    "Logistic Regression Confusion Matrix",
+    fontsize=14,
+    pad=15
+)
+
+axes[0, 1].set_xlabel("Predicted Label")
+axes[0, 1].set_ylabel("True Label")
+
+sns.heatmap(
+    cm_rf,
+    annot=True,
+    fmt="d",
+    cmap="RdYlGn",
+    linewidths=2,
+    linecolor="white",
+    cbar=False,
+    square=True,
+    annot_kws={"size": 13, "weight": "bold"},
+    xticklabels=["No", "Yes"],
+    yticklabels=["No", "Yes"],
+    ax=axes[1, 0]
+)
+
+axes[1, 0].set_title(
+    "Random Forest Confusion Matrix",
+    fontsize=14,
+    pad=15
+)
+
+axes[1, 0].set_xlabel("Predicted Label")
+axes[1, 0].set_ylabel("True Label")
+
+axes[1, 1].barh(
+    top_features["Feature"],
+    top_features["Importance"],
+    color=GREEN,
+    edgecolor="white",
+    height=0.7
+)
+
+axes[1, 1].set_title(
+    "Top 20 Important Features",
+    fontsize=14,
+    pad=15
+)
+
+axes[1, 1].set_xlabel("Importance Score")
+axes[1, 1].set_ylabel("Weather Features")
+axes[1, 1].grid(axis="x")
+axes[1, 1].grid(axis="y", visible=False)
+
+for ax in axes.flat:
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    ax.tick_params(axis="both", labelsize=9)
+
+plt.tight_layout(rect=[0, 0, 1, 0.95])
+
+plt.savefig(
+    "outputs/complete_dashboard.png",
+    dpi=300,
+    bbox_inches="tight",
+    facecolor=fig.get_facecolor()
+)
+
+plt.show()
+
+fig, axes = plt.subplots(
+    1,
+    2,
+    figsize=(13, 5)
+)
+
+fig.suptitle(
+    "Model Performance Comparison",
+    fontsize=18,
+    fontweight="bold",
+    color="#247A46"
+)
+
+metrics = ["Accuracy", "Recall"]
+
+for ax, metric in zip(axes, metrics):
+    bars = ax.bar(
+        comparison["Model"],
+        comparison[metric],
+        color=[YELLOW, GREEN],
+        width=0.5,
+        edgecolor="white",
+        linewidth=2
+    )
+
+    ax.set_title(metric, fontsize=14)
+    ax.set_ylabel("Score")
+    ax.set_ylim(0, 1)
+    ax.bar_label(
+        bars,
+        fmt="%.3f",
+        padding=5,
+        fontweight="bold"
+    )
+    ax.grid(axis="y")
+    ax.grid(axis="x", visible=False)
+
+plt.tight_layout()
+
+plt.savefig(
+    "outputs/model_comparison_graph.png",
+    dpi=300,
+    bbox_inches="tight"
+)
+
+plt.show()
+
+joblib.dump(
+    best_rf_model,
+    "models/indian_rainfall_model.joblib"
+)
+
+print("\nBest Model Based on Accuracy:")
+print(comparison.loc[comparison["Accuracy"].idxmax()])
+
+print("\nBest Model Based on Rainfall Recall:")
+print(comparison.loc[comparison["Recall"].idxmax()])
+
+print("\nProject Completed Successfully!")
+
+print("\nGenerated Files:")
+print("outputs/complete_dashboard.png")
+print("outputs/model_comparison_graph.png")
+print("outputs/model_comparison.csv")
+print("outputs/feature_importance.csv")
+print("models/indian_rainfall_model.joblib")
